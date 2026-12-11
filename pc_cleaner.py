@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PC Cleaner: one-click junk cleaner for Arch Linux, made for the KDE desktop.
+PC Cleaner: one-click junk cleaner for Linux (Arch, Debian/Ubuntu, Fedora, openSUSE, SteamOS, Bazzite).
 
 Scan, see exactly what will go and how much space each thing frees, toggle
 anything off, then clean everything with one button and one password prompt.
@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (  # noqa: E402
 )
 
 APP_NAME = "PC Cleaner"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 
 
 # ───────────────────────────── theme ─────────────────────────────
@@ -413,6 +413,10 @@ class ItemRow(QFrame):
             w = self.detail_box.takeAt(0).widget()
             if w:
                 w.deleteLater()
+        if res.hidden:        # doesn't apply to this PC: don't show it at all
+            self.hide()
+            self.toggle.set_quiet(False)
+            return
         if not res.available:
             self.size.blank("n/a")
             self.toggle.setEnabled(False)
@@ -590,14 +594,15 @@ class CategoryCard(QFrame):
         self.size.animate_to(sum(r.result.size for r in self.rows if r.active), 450)
 
     def scanned(self):
-        avail = [r for r in self.rows if r.result and r.result.available]
-        self.setVisible(bool(avail))
+        shown = [r for r in self.rows if r.result and not r.result.hidden]
+        avail = [r for r in shown if r.result.available]
+        self.setVisible(bool(shown))
         self._sync_toggle()
         self._update_size()
         total = sum(r.result.size for r in avail)
         sel = sum(r.result.size for r in self.rows if r.active)
         where = sorted({drive_name(r.item.location) for r in avail if r.result.size})
-        bits = [f"{len(avail)} of {len(self.rows)} found"]
+        bits = [f"{len(avail)} of {len(shown)} found" if len(shown) > 1 else "1 item"]
         if where:
             bits.append("frees space on " + " and ".join(where))
         if total > sel:
@@ -607,6 +612,7 @@ class CategoryCard(QFrame):
     def reset(self):
         for r in self.rows:
             r.gen += 1
+            r.show()
             r.result = None
             r.size.setToolTip("")
             r.size.blank()

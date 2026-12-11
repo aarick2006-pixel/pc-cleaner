@@ -51,6 +51,7 @@ def run(cmd, timeout=60):
 def disk_size(path):
     """Bytes a file or folder really uses on disk. Never follows symlinks."""
     total = 0
+    seen = set()
     try:
         st = os.lstat(path)
     except OSError:
@@ -67,6 +68,11 @@ def disk_size(path):
                         st = e.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    if st.st_nlink > 1 and not e.is_dir(follow_symlinks=False):
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen:
+                            continue
+                        seen.add(key)
                     total += st.st_blocks * 512
                     if e.is_dir(follow_symlinks=False):
                         stack.append(e.path)
@@ -106,16 +112,89 @@ def proc_running(names):
     return [n for n in names if n in running]
 
 
+# ───────────────────────── which distro is this? ─────────────────────────
+
+class Distro:
+    def __init__(self):
+        path = os.environ.get("PCC_OS_RELEASE", "/etc/os-release")
+        info = {}
+        try:
+            with open(path, errors="replace") as f:
+                for line in f:
+                    if "=" in line and not line.startswith("#"):
+                        k, v = line.rstrip("\n").split("=", 1)
+                        info[k] = v.strip().strip('"')
+        except OSError:
+            pass
+        self.id = info.get("ID", "").lower()
+        self.like = set(info.get("ID_LIKE", "").lower().split())
+        self.name = info.get("PRETTY_NAME") or info.get("NAME") or "Linux"
+        # Read-only systems (SteamOS, Bazzite, Silverblue…): the package system isn't ours to touch.
+        self.ostree = os.path.exists(os.environ.get("PCC_OSTREE", "/run/ostree-booted"))
+        self.steamos = self.id in ("steamos", "holo")
+        self.immutable = self.ostree or self.steamos
+
+    def is_like(self, *names):
+        return self.id in names or bool(self.like & set(names))
+
+
+_DISTRO = None
+
+
+def distro():
+    global _DISTRO
+    if _DISTRO is None:
+        _DISTRO = Distro()
+    return _DISTRO
+
+
+FAMILIES = {
+    "pacman": ("arch", "archlinux", "cachyos", "endeavouros", "manjaro", "garuda", "steamos", "holo"),
+    "apt-get": ("debian", "ubuntu", "linuxmint", "pop", "elementary", "zorin", "kali", "raspbian"),
+    "dnf": ("fedora", "rhel", "centos", "rocky", "almalinux", "nobara", "bazzite"),
+    "zypper": ("suse", "opensuse", "opensuse-leap", "opensuse-tumbleweed", "sles"),
+}
+
+
+def pkg_manager_blocked(tool):
+    """None if package tool `tool` can be used, otherwise a ScanResult explaining why not.
+
+    A tool is only used on its own distro family, so e.g. a stray `apt` on an Arch PC is ignored.
+    If /etc/os-release can't be read we fall back to "is the tool installed".
+    """
+    d = distro()
+    if not shutil.which(tool):
+        return ScanResult(available=False, hidden=True, reason=f"{tool} isn't on this system")
+    if (d.id or d.like) and not d.is_like(*FAMILIES.get(tool, ())):
+        return ScanResult(available=False, hidden=True, reason=f"{tool} isn't used on {d.name}")
+    if d.immutable:
+        return ScanResult(available=False, hidden=True,
+                          reason=f"{d.name} has a read-only system, packages aren't cleaned here")
+    return None
+
+
+SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._+:~-]*\Z")
+
+
+def safe_names(names):
+    return [n for n in names if SAFE_NAME.match(n)]
+
+
+def sum_files(paths):
+    return sum(disk_size(p) for p in paths)
+
+
 # ───────────────────────── model ─────────────────────────
 
 class ScanResult:
-    def __init__(self, size=0, details=None, payload=None, available=True, reason="", note=""):
+    def __init__(self, size=0, details=None, payload=None, available=True, reason="", note="", hidden=False):
         self.size = size              # bytes that cleaning would free
         self.details = details or []  # [(label, bytes)] shown when you expand the item
         self.payload = payload        # whatever clean needs (paths, package names…)
         self.available = available    # False = not on this system (e.g. no Steam)
         self.reason = reason          # why unavailable
         self.note = note              # short extra info ("Firefox is open, skipped")
+        self.hidden = hidden          # True = doesn't apply to this PC, so don't show the row at all
 
 
 class Item:
@@ -147,8 +226,9 @@ class PacmanCache(Item):
     location = "/var/cache/pacman/pkg"
 
     def scan(self):
-        if not shutil.which("pacman"):
-            return ScanResult(available=False, reason="Not an Arch-based system")
+        blocked = pkg_manager_blocked("pacman")
+        if blocked:
+            return blocked
         if not shutil.which("paccache"):
             return ScanResult(available=False, reason="Install pacman-contrib to enable this")
         def dry(args):
@@ -181,7 +261,7 @@ class AurCache(Item):
     def scan(self):
         dirs = self._dirs()
         if not dirs:
-            return ScanResult(available=False, reason="No yay or paru cache found")
+            return ScanResult(available=False, hidden=True, reason="No yay or paru cache found")
         entries = [(p, disk_size(p)) for d in dirs for p in children(d)]
         entries.sort(key=lambda e: e[1], reverse=True)
         details = [(os.path.basename(p), s) for p, s in entries]
@@ -203,8 +283,9 @@ class Orphans(Item):
     location = "/usr"
 
     def scan(self):
-        if not shutil.which("pacman"):
-            return ScanResult(available=False, reason="Not an Arch-based system")
+        blocked = pkg_manager_blocked("pacman")
+        if blocked:
+            return blocked
         code, out = run(["pacman", "-Qdtq"])
         names = [n for n in out.split() if re.fullmatch(r"[a-z0-9@._+-]+", n)] if code == 0 else []
         if not names:
@@ -237,7 +318,7 @@ class Journal(Item):
 
     def scan(self):
         if not shutil.which("journalctl"):
-            return ScanResult(available=False, reason="systemd journal not found")
+            return ScanResult(available=False, hidden=True, reason="systemd journal not found")
         _, out = run(["journalctl", "--disk-usage"])
         m = re.search(r"take up\s+([\d.]+)\s*([KMGT]?)", out)
         reported = parse_size(m.group(1), m.group(2) or "B") if m else 0
@@ -269,7 +350,7 @@ class CoreDumps(Item):
 
     def scan(self):
         if not os.path.isdir(self.DIR):
-            return ScanResult(available=False, reason="No crash dump folder")
+            return ScanResult(available=False, hidden=True, reason="No crash dump folder")
         files = [(os.path.basename(p), disk_size(p)) for p in children(self.DIR)]
         files.sort(key=lambda f: f[1], reverse=True)
         pretty = []
@@ -348,7 +429,7 @@ class _SteamLeftovers(Item):
     def scan(self):
         libs, missing, listed = steam_info()
         if not libs:
-            return ScanResult(available=False, reason="Steam not found")
+            return ScanResult(available=False, hidden=True, reason="Steam not found")
         if missing:
             # Can't tell which games live on a missing drive: refuse rather than guess.
             return ScanResult(available=False,
@@ -447,7 +528,7 @@ class BrowserCache(Item):
             details.append((name, size))
             paths += dirs
         if not details:
-            return ScanResult(available=False, reason="No browser cache found")
+            return ScanResult(available=False, hidden=True, reason="No browser cache found")
         note = f"Close {', '.join(skipped)} to clean {'it' if len(skipped) == 1 else 'them'}" if skipped else ""
         return ScanResult(sum(s for _, s in details), details, paths, note=note)
 
@@ -470,7 +551,7 @@ class DevCaches(Item):
     def scan(self):
         found = [(label, d, disk_size(d)) for label, d in self.DIRS if os.path.isdir(d)]
         if not found:
-            return ScanResult(available=False, reason="No developer caches found")
+            return ScanResult(available=False, hidden=True, reason="No developer caches found")
         return ScanResult(sum(s for *_, s in found), [(l, s) for l, _, s in found], [d for _, d, _ in found])
 
     def clean_user(self, result):
@@ -509,10 +590,249 @@ class Trash(Item):
             pass
 
 
+
+# ───────────────────────── Debian, Ubuntu, Mint, Pop!_OS (apt) ─────────────────────────
+
+class AptCache(Item):
+    id = "apt_cache"
+    name = "Downloaded package files"
+    note = "apt cache · .deb files that were already installed"
+    needs_root = True
+    location = "/var/cache/apt"
+    DIR = "/var/cache/apt/archives"
+
+    def scan(self):
+        blocked = pkg_manager_blocked("apt-get")
+        if blocked:
+            return blocked
+        debs = glob.glob(os.path.join(self.DIR, "*.deb")) + glob.glob(os.path.join(self.DIR, "partial", "*"))
+        details = sorted(((os.path.basename(p), disk_size(p)) for p in debs), key=lambda d: d[1], reverse=True)
+        return ScanResult(sum(s for _, s in details), details)
+
+    def root_commands(self, result):
+        return ["DEBIAN_FRONTEND=noninteractive apt-get clean"]
+
+
+class AptUnused(Item):
+    id = "apt_unused"
+    name = "Unused packages and old kernels"
+    note = "installed only to support software you've since removed"
+    default_on = False
+    risky = "Check the list first, and keep a kernel you know boots."
+    needs_root = True
+    location = "/usr"
+
+    def scan(self):
+        blocked = pkg_manager_blocked("apt-get")
+        if blocked:
+            return blocked
+        _, out = run(["apt-get", "-s", "-o", "Debug::NoLocking=1", "autoremove", "--purge"], timeout=90)
+        names = safe_names(re.findall(r"^(?:Remv|Purg) (\S+)", out, re.M))
+        names = list(dict.fromkeys(names))
+        if not names:
+            return ScanResult(0, [], [])
+        _, sizes = run(["dpkg-query", "-W", "-f", "${Package} ${Installed-Size}\n", *names])
+        size_of = {}
+        for line in sizes.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                size_of[parts[0].split(":")[0]] = int(parts[1]) * 1024
+        details = []
+        for n in names:
+            label = n + ("  (old kernel)" if re.match(r"linux-(image|headers|modules)", n) else "")
+            details.append((label, size_of.get(n.split(":")[0], 0)))
+        details.sort(key=lambda d: d[1], reverse=True)
+        return ScanResult(sum(s for _, s in details), details, names)
+
+    def root_commands(self, result):
+        if not result.payload:
+            return []
+        return ["DEBIAN_FRONTEND=noninteractive apt-get -y purge " + " ".join(shlex.quote(n) for n in result.payload)]
+
+
+# ───────────────────────── Fedora, Nobara (dnf) ─────────────────────────
+
+class DnfCache(Item):
+    id = "dnf_cache"
+    name = "Downloaded package data"
+    note = "dnf cache · repository metadata and downloaded packages"
+    needs_root = True
+    location = "/var/cache"
+    DIRS = ["/var/cache/libdnf5", "/var/cache/dnf"]
+
+    def scan(self):
+        blocked = pkg_manager_blocked("dnf")
+        if blocked:
+            return blocked
+        details = [(d, disk_size(d)) for d in self.DIRS if os.path.isdir(d)]
+        return ScanResult(sum(s for _, s in details), details)
+
+    def root_commands(self, result):
+        return ["dnf clean all"]
+
+
+class DnfUnused(Item):
+    id = "dnf_unused"
+    name = "Unused packages"
+    note = "installed only to support software you've since removed"
+    default_on = False
+    risky = "Check the list first: optional extras you use can show up here."
+    needs_root = True
+    location = "/usr"
+
+    def scan(self):
+        blocked = pkg_manager_blocked("dnf")
+        if blocked:
+            return blocked
+        _, out = run(["dnf", "repoquery", "--unneeded", "-q", "--queryformat", "%{name}\n"], timeout=120)
+        names = [n for n in safe_names(out.split()) if not n.startswith("kernel")]
+        names = list(dict.fromkeys(names))
+        if not names:
+            return ScanResult(0, [], [])
+        _, sizes = run(["rpm", "-q", "--qf", "%{NAME} %{SIZE}\n", *names])
+        details = []
+        for line in sizes.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                details.append((parts[0], int(parts[1])))
+        details.sort(key=lambda d: d[1], reverse=True)
+        return ScanResult(sum(s for _, s in details), details, [n for n, _ in details])
+
+    def root_commands(self, result):
+        if not result.payload:
+            return []
+        return ["dnf remove -y " + " ".join(shlex.quote(n) for n in result.payload)]
+
+
+# ───────────────────────── openSUSE (zypper) ─────────────────────────
+
+class ZypperCache(Item):
+    id = "zypper_cache"
+    name = "Downloaded package files"
+    note = "zypper cache · repository data and downloaded packages"
+    needs_root = True
+    location = "/var/cache/zypp"
+    DIR = "/var/cache/zypp"
+
+    def scan(self):
+        blocked = pkg_manager_blocked("zypper")
+        if blocked:
+            return blocked
+        parts = [(os.path.basename(p), disk_size(p)) for p in children(self.DIR)]
+        parts.sort(key=lambda d: d[1], reverse=True)
+        return ScanResult(sum(s for _, s in parts), parts)
+
+    def root_commands(self, result):
+        return ["zypper --non-interactive clean --all"]
+
+
+# ───────────────────────── Bazzite, Silverblue and other rpm-ostree systems ─────────────────────────
+
+class RpmOstreeCache(Item):
+    id = "rpm_ostree"
+    name = "System update cache"
+    note = "rpm-ostree · cached repository data (your installed system is untouched)"
+    needs_root = True
+    location = "/var/cache/rpm-ostree"
+    DIR = "/var/cache/rpm-ostree"
+
+    def scan(self):
+        if not shutil.which("rpm-ostree") or not distro().ostree:
+            return ScanResult(available=False, hidden=True, reason="Not an rpm-ostree system")
+        return ScanResult(disk_size(self.DIR), [("Repository metadata", disk_size(self.DIR))])
+
+    def root_commands(self, result):
+        return ["rpm-ostree cleanup --repomd"]
+
+
+# ───────────────────────── Flatpak and Snap (any distro) ─────────────────────────
+
+class _FlatpakUnused(Item):
+    scope = "user"
+    base = ""
+
+    def _unused(self):
+        _, out = run(["flatpak", "uninstall", f"--{self.scope}", "--unused", "--assumeno"], timeout=90)
+        refs = []
+        for m in re.finditer(r"^\s*\d+\.\s+(?:\[.\]\s+)?(\S+)\s+(\S+)", out, re.M):
+            ref_id, branch = m.groups()
+            if SAFE_NAME.match(ref_id) and SAFE_NAME.match(branch) and "." in ref_id:
+                refs.append((ref_id, branch))
+        return refs
+
+    def scan(self):
+        if not shutil.which("flatpak"):
+            return ScanResult(available=False, hidden=True, reason="Flatpak isn't installed")
+        details = []
+        for ref_id, branch in self._unused():
+            paths = glob.glob(os.path.join(self.base, ref_id, "*", branch)) or \
+                glob.glob(os.path.join(self.base, "..", "app", ref_id, "*", branch))
+            details.append((f"{ref_id}  ({branch})", sum_files(paths)))
+        details.sort(key=lambda d: d[1], reverse=True)
+        return ScanResult(sum(s for _, s in details), details, [d for d, _ in details])
+
+
+class FlatpakUserUnused(_FlatpakUnused):
+    id = "flatpak_user"
+    name = "Unused Flatpak runtimes (your apps)"
+    note = "leftovers from Flatpak apps you've removed · installed for your account"
+    scope = "user"
+    base = os.path.join(XDG_DATA, "flatpak", "runtime")
+    location = XDG_DATA
+
+    def clean_user(self, result):
+        if result.payload:
+            run(["flatpak", "uninstall", "--user", "--unused", "-y", "--noninteractive"], timeout=900)
+
+
+class FlatpakSystemUnused(_FlatpakUnused):
+    id = "flatpak_system"
+    name = "Unused Flatpak runtimes (system-wide)"
+    note = "leftovers from Flatpak apps you've removed · installed for everyone"
+    scope = "system"
+    base = "/var/lib/flatpak/runtime"
+    needs_root = True
+    location = "/var/lib/flatpak"
+
+    def root_commands(self, result):
+        return ["flatpak uninstall --system --unused -y --noninteractive"] if result.payload else []
+
+
+class SnapOldVersions(Item):
+    id = "snap_old"
+    name = "Old Snap versions"
+    note = "snapd keeps earlier revisions of each app that are no longer used"
+    needs_root = True
+    location = "/var/lib/snapd"
+
+    def scan(self):
+        if not shutil.which("snap"):
+            return ScanResult(available=False, hidden=True, reason="Snap isn't installed")
+        _, out = run(["snap", "list", "--all"])
+        old = []
+        for line in out.splitlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 4 and "disabled" in cols[-1] and SAFE_NAME.match(cols[0]) and cols[2].isdigit():
+                old.append((cols[0], cols[2]))
+        details = []
+        for name, rev in old:
+            details.append((f"{name}  (revision {rev})",
+                            disk_size(f"/var/lib/snapd/snaps/{name}_{rev}.snap")))
+        details.sort(key=lambda d: d[1], reverse=True)
+        return ScanResult(sum(s for _, s in details), details, old)
+
+    def root_commands(self, result):
+        return [f"snap remove {shlex.quote(n)} --revision={shlex.quote(r)}" for n, r in (result.payload or [])]
+
+
 # ───────────────────────── catalogue ─────────────────────────
 
 CATEGORIES = [
-    ("packages", "Packages", "package-x-generic", [PacmanCache(), AurCache(), Orphans()]),
+    ("packages", "Packages", "package-x-generic",
+     [PacmanCache(), AurCache(), Orphans(),
+      AptCache(), AptUnused(), DnfCache(), DnfUnused(), ZypperCache(), RpmOstreeCache()]),
+    ("bundles", "Flatpak and Snap", "flatpak-discover",
+     [FlatpakUserUnused(), FlatpakSystemUnused(), SnapOldVersions()]),
     ("logs", "Logs and crashes", "utilities-log-viewer", [Journal(), CoreDumps()]),
     ("games", "Games", "applications-games", [SteamShaderCache(), SteamPrefixes()]),
     ("apps", "App caches", "preferences-web-browser-cache", [BrowserCache(), Thumbnails(), DevCaches()]),
