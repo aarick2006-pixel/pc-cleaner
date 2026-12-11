@@ -60,7 +60,3 @@ Run without installing: `python3 pc_cleaner.py`. To run the space check by hand:
 - It only ever deletes inside caches, your trash and Steam's leftover folders for uninstalled games. Your documents, photos, saves of installed games and game installs are never touched.
 - Anything that isn't 100% safe is off by default and asks again before cleaning.
 - System cleaning uses the standard tools (`paccache`, `journalctl --vacuum-size`, `pacman -Rns`) rather than deleting files by hand.
-
-## License
-
-[MIT](LICENSE)

@@ -7,8 +7,6 @@ anything off, then clean everything with one button and one password prompt.
 
   pc-cleaner           open the app
   pc-cleaner --check   warn with a notification if a drive is almost full
-
-License: MIT
 """
 import os
 import sys
